@@ -1,0 +1,26 @@
+# Проверки для pull request и веток (кроме main). Вся логика в tools/ci.sh: тот же скрипт можно запустить локально.
+# Релиз по-прежнему делает release.yml, когда в main меняется CHANGELOG.md.
+name: ci
+on:
+  pull_request:
+  push:
+    branches-ignore: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Проверки (tools/ci.sh)
+        env:
+          I18N_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: tools/ci.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: singbox-panel-deb
+          path: singbox-panel_*_all.deb
+          retention-days: 7
