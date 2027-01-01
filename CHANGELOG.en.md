@@ -1,3 +1,14 @@
+## 2.10.2
+- SSH tunnels: a new card in the Subscription tab. Add, edit and delete tunnels right in the panel (the "ssh" outbound in sing-box, requires sing-box 1.6+). Sign in with a password, your own private key, or a newly generated key (the public key is shown for authorized_keys). The server address is written to the config as an IP and the server host key is pinned when the tunnel is added (can be turned off). A tunnel can be added to a group and made the main exit (route.final).
+  - SSH carries TCP only: UDP (QUIC, voice calls) does not go through the tunnel, and DNS must go over TCP or DoH through the tunnel.
+- Kill switch (Settings → Network): if the SSH tunnel drops or sing-box stops, internet access is cut off completely. These are iptables rules (IPv4 and IPv6) that do not depend on sing-box and are applied at boot before the network comes up. Only traffic into TUN, local networks and connections to the SSH servers (plus your own address list) is allowed. Rules are updated without a gap in protection and also cover gateway-mode devices.
+  - TUN and the main exit are checked before enabling: it must lead to an SSH tunnel. "Direct" rules for non-local destinations will not work.
+  - Enabling the kill switch turns off "direct mode when stopped" (they are incompatible), and TUN cannot be disabled while the kill switch is on.
+  - Console escape hatch: `singbox-panel killswitch off`.
+- A separate "TUN" card in Settings → Network with "Enable TUN" and "Disable TUN" buttons (previously the button appeared only in the status area and vanished when statistics come from the Clash API). The button is also in the kill switch card.
+- English interface: the TUN, kill switch and SSH tunnel cards and messages are now translated.
+- For developers: the `tools/ci.sh` script (also run by CI): Python 3.7 and JavaScript syntax, English translation coverage of new strings, SSH and kill switch tests, CHANGELOG check, a trial deb build.
+
 ## 2.9.0
 - New "Ad and site blocking" card in Routing (everything is enabled only by a button, with confirmation and a config rollback if sing-box fails to start; requires sing-box 1.11+).
   - Ads: a ready-made SagerNet ad domain list (geosite category-ads-all) and a "block" rule at the top of the rule list. The list is downloaded at start through "proxy" and cached.

@@ -611,6 +611,8 @@ def tun_toggle(body: dict, user: str = Depends(auth)):
             _tunc["t"] = 0.0
             return apply_config(json.dumps(cfg), "apply")
         if not body.get("enable"):
+            if (load_state().get("killswitch") or {}).get("enabled") and any(i.get("type") == "tun" for i in ibs):
+                return {"ok": False, "error": "Включён kill switch: без TUN весь интернет будет заблокирован. Сначала выключите kill switch"}
             before = len(ibs)
             ibs[:] = [i for i in ibs if i.get("type") != "tun"]
             if len(ibs) == before:
@@ -976,6 +978,8 @@ def fallback_get(user: str = Depends(auth)):
 def fallback_set(body: dict, user: str = Depends(auth)):
     with LOCK:
         st = load_state()
+        if body.get("enable") and (st.get("killswitch") or {}).get("enabled"):
+            return {"ok": False, "error": "Включён kill switch: прямой режим при остановке sing-box с ним несовместим (интернет без туннеля заблокирован)"}
         st["direct_fallback"] = bool(body.get("enable"))
         save_state(st)
     if not st["direct_fallback"]:
@@ -5084,6 +5088,7 @@ After=network.target
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/bin/sh {GW_DIR}/up.sh
+ExecStartPost=-/bin/sh -c 'test -f {KS_DIR}/up.sh && /bin/sh {KS_DIR}/up.sh'
 ExecStop=/bin/sh {GW_DIR}/down.sh
 
 [Install]
@@ -5195,6 +5200,8 @@ def reset_all(body: dict, user: str = Depends(auth)):
     with LOCK:
         gateway_disable()
         log.append("режим шлюза выключен")
+        ks_disable()
+        log.append("kill switch выключен")
         run(["systemctl", "disable", "--now", SERVICE + ".service"], timeout=60)
         log.append("служба sing-box остановлена и отключена")
         upath = os.path.join(SYSTEMD_DIR, SERVICE + ".service")
@@ -5220,7 +5227,7 @@ def reset_all(body: dict, user: str = Depends(auth)):
         run(["systemctl", "daemon-reload"])
         xray_remove_files(log)
         _rm(CONFIG, log)
-        for d in (BACKUPS, BIN_BACKUPS, UPD_DIR, GW_DIR, STATE_FILE, TRAFFIC_FILE, PRESETS_FILE, OS_LOG):
+        for d in (BACKUPS, BIN_BACKUPS, UPD_DIR, GW_DIR, KS_DIR, STATE_FILE, TRAFFIC_FILE, PRESETS_FILE, OS_LOG):
             _rm(d, log)
         _traffic.update(loaded=False, since=0, rx=0, tx=0, last=None)
         _version["v"] = ""
@@ -5908,6 +5915,521 @@ def sbproxy_set(body: dict, user: str = Depends(auth)):
         return res
 
 
+# ------------------------------------------------ SSH-туннели (outbound «ssh» в sing-box) и kill switch
+# SSH-туннель — это обычный outbound sing-box с type=ssh (только TCP). Kill switch — правила iptables,
+# которые не зависят от sing-box: наружу разрешён только трафик в TUN, в локальные сети и на IP:порт SSH-серверов.
+# Если туннель упал или sing-box остановлен — всё остальное блокируется, интернета нет.
+SSH_PREFIX = "ssh-"
+SSH_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
+SSH_USER_RE = re.compile(r"^[A-Za-z0-9_.@-]{1,64}$")
+SSH_HOST_RE = re.compile(r"^[A-Za-z0-9.:_-]{1,253}$")
+KS_DIR = os.path.join(DATA, "killswitch")
+KS_UNIT = "singbox-panel-killswitch"
+KS_V4_LOCAL = PRIVATE_NETS + ["224.0.0.0/4", "255.255.255.255/32"]
+KS_V6_LOCAL = ["::1/128", "fe80::/10", "fc00::/7", "ff00::/8"]
+
+
+def ssh_resolve(host):
+    """(ip, ошибка). IP-адрес возвращается как есть, имя разрешается (IPv4 в приоритете)."""
+    try:
+        return str(ipaddress.ip_address(host)), None
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except OSError as e:
+        return None, f"Не удалось определить IP для {host}: {e}"
+    ips = [i[4][0] for i in infos]
+    v4 = [a for a in ips if ":" not in a]
+    return ((v4 or ips)[0], None) if ips else (None, f"Нет адресов для {host}")
+
+
+def ssh_hostkeys(ip, port):
+    """Открытые ключи сервера через ssh-keyscan: (['ssh-ed25519 AAAA…', …], ошибка)."""
+    if not shutil.which("ssh-keyscan"):
+        return None, "Не найден ssh-keyscan (пакет openssh-client). Снимите галочку проверки ключа сервера или установите пакет"
+    rc, out = run(["ssh-keyscan", "-T", "8", "-p", str(port), "-t", "ed25519,ecdsa,rsa", ip], timeout=40)
+    keys = []
+    for line in out.splitlines():
+        f = line.split()
+        if line.startswith("#") or len(f) < 3:
+            continue
+        k = f"{f[1]} {f[2]}"
+        if k not in keys:
+            keys.append(k)
+    if not keys:
+        return None, f"Не удалось получить ключи сервера {ip}:{port} (недоступен или не SSH): {out[-200:]}"
+    return keys, None
+
+
+def ssh_keygen(name):
+    """Новая пара ключей ed25519: (приватный, публичный, ошибка). Файлы на диске не остаются."""
+    if not shutil.which("ssh-keygen"):
+        return None, None, "Не найден ssh-keygen (пакет openssh-client)"
+    tmp = tempfile.mkdtemp(prefix="sbp-key-")
+    try:
+        path = os.path.join(tmp, "k")
+        rc, out = run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"singbox-panel-{name}", "-f", path], timeout=30)
+        if rc != 0:
+            return None, None, "ssh-keygen: " + out[-200:]
+        with open(path) as f:
+            priv = f.read()
+        with open(path + ".pub") as f:
+            pub = f.read().strip()
+        return priv, pub, None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def ssh_nodes(cfg):
+    return [o for o in (cfg.get("outbounds") or []) if isinstance(o, dict) and o.get("type") == "ssh"]
+
+
+def ssh_view(cfg):
+    meta = (load_state().get("ssh") or {}).get("tunnels") or {}
+    outs = cfg.get("outbounds") or []
+    groups = [o for o in outs if o.get("type") in ("selector", "urltest")]
+    final = (cfg.get("route") or {}).get("final")
+    res = []
+    for o in ssh_nodes(cfg):
+        tag, m = o["tag"], meta.get(o["tag"]) or {}
+        res.append({"tag": tag, "name": tag[len(SSH_PREFIX):] if tag.startswith(SSH_PREFIX) else tag,
+                    "host": m.get("host") or o.get("server"), "ip": o.get("server"), "port": o.get("server_port", 22),
+                    "user": o.get("user", ""),
+                    "auth": "key" if (o.get("private_key") or o.get("private_key_path")) else "password",
+                    "pinned": bool(o.get("host_key")), "pub": m.get("pub", ""), "final": final == tag,
+                    "groups": [g["tag"] for g in groups if tag in (g.get("outbounds") or [])]})
+    return res
+
+
+def _ssh_apply(cfg):
+    """Сохраняет конфиг с проверкой и перезапуском. Если kill switch включён, сначала разрешает новые адреса, потом
+    (и после отката тоже) приводит правила в соответствие с тем, что реально лежит в конфиге."""
+    ks_on = bool((load_state().get("killswitch") or {}).get("enabled"))
+    if ks_on:
+        ks_sync(cfg)
+    try:
+        return apply_config(json.dumps(cfg), "apply")
+    finally:
+        if ks_on:
+            ks_sync()
+
+
+@app.get("/api/ssh")
+def ssh_get(user: str = Depends(auth)):
+    try:
+        cfg = _cfg_read()
+    except (OSError, ValueError) as e:
+        return {"ok": False, "error": f"Не удалось прочитать конфиг: {e}"}
+    outs = cfg.get("outbounds") or []
+    return {"ok": True, "tunnels": ssh_view(cfg),
+            "groups": [o["tag"] for o in outs if o.get("type") in ("selector", "urltest") and o.get("tag")],
+            "keyscan": bool(shutil.which("ssh-keyscan")), "keygen": bool(shutil.which("ssh-keygen")),
+            "version_ok": (parse_ver(sb_version()) or (1, 12, 0)) >= (1, 6, 0)}
+
+
+@app.post("/api/ssh")
+def ssh_set(body: dict, user: str = Depends(auth)):
+    act = body.get("action")
+    with LOCK:
+        try:
+            cfg = _cfg_read()
+        except (OSError, ValueError) as e:
+            return {"ok": False, "error": f"Не удалось прочитать конфиг: {e}"}
+        outs = cfg.setdefault("outbounds", [])
+        route = cfg.setdefault("route", {})
+        st = load_state()
+        meta = st.setdefault("ssh", {}).setdefault("tunnels", {})
+        name = str(body.get("name") or "").strip()
+        if name.startswith(SSH_PREFIX):
+            name = name[len(SSH_PREFIX):]
+        if not SSH_NAME_RE.match(name):
+            return {"ok": False, "error": "Имя: латиница, цифры, «_», «-», «.», до 40 символов"}
+        tag = SSH_PREFIX + name
+        old = next((o for o in outs if o.get("tag") == tag), None)
+
+        if act == "final":
+            if old is None:
+                return {"ok": False, "error": "Туннель не найден"}
+            route["final"] = tag
+            return _ssh_apply(cfg)
+
+        if act == "delete":
+            if old is None:
+                return {"ok": False, "error": "Туннель не найден"}
+            if route.get("final") == tag:
+                return {"ok": False, "error": "Этот туннель сейчас основной выход (route.final). Сначала выберите другой выход"}
+            outs[:] = [o for o in outs if o.get("tag") != tag]
+            _replace_refs_remove(cfg, tag)
+            bad = dangling_refs(cfg)
+            if bad:
+                return {"ok": False, "error": "Туннель используется в правилах: " + "; ".join(bad)}
+            res = _ssh_apply(cfg)
+            if res.get("ok"):
+                meta.pop(tag, None)
+                save_state(st)
+            return res
+
+        if act != "save":
+            raise HTTPException(400, "Недопустимое действие")
+        if old is not None and old.get("type") != "ssh":
+            return {"ok": False, "error": f"Тег уже занят другим узлом: {tag}"}
+
+        host = str(body.get("host") or "").strip().strip("[]")
+        if not SSH_HOST_RE.match(host):
+            return {"ok": False, "error": "Укажите адрес SSH-сервера (IP или доменное имя)"}
+        try:
+            port = int(body.get("port") or 22)
+        except (TypeError, ValueError):
+            port = 0
+        if not 1 <= port <= 65535:
+            return {"ok": False, "error": "Порт — число от 1 до 65535"}
+        usr = str(body.get("user") or "").strip()
+        if not SSH_USER_RE.match(usr):
+            return {"ok": False, "error": "Укажите имя пользователя SSH"}
+        ip, err = ssh_resolve(host)
+        if err:
+            return {"ok": False, "error": err}
+
+        o = {"type": "ssh", "tag": tag, "server": ip, "server_port": port, "user": usr}
+        pub = (meta.get(tag) or {}).get("pub", "")
+        auth_kind = body.get("auth") or "password"
+        if auth_kind == "password":
+            pw = body.get("password")
+            if pw:
+                o["password"] = str(pw)
+            elif old and old.get("password"):
+                o["password"] = old["password"]
+            else:
+                return {"ok": False, "error": "Укажите пароль"}
+            pub = ""
+        elif auth_kind in ("key", "generate"):
+            if auth_kind == "generate":
+                priv, pub, err = ssh_keygen(name)
+                if err:
+                    return {"ok": False, "error": err}
+            else:
+                text = str(body.get("key_text") or "").strip()
+                if text:
+                    if "PRIVATE KEY" not in text:
+                        return {"ok": False, "error": "Это не похоже на приватный ключ (нужен блок -----BEGIN … PRIVATE KEY-----)"}
+                    priv, pub = text.replace("\r\n", "\n") + "\n", ""
+                elif old and old.get("private_key"):
+                    priv = old["private_key"]
+                else:
+                    return {"ok": False, "error": "Вставьте приватный ключ или выберите «создать новый ключ»"}
+            o["private_key"] = priv
+            phrase = body.get("key_pass")
+            if phrase:
+                o["private_key_passphrase"] = str(phrase)
+            elif old and old.get("private_key_passphrase") and auth_kind == "key" and not str(body.get("key_text") or "").strip():
+                o["private_key_passphrase"] = old["private_key_passphrase"]
+        else:
+            return {"ok": False, "error": "Неизвестный способ входа"}
+
+        same = old is not None and old.get("server") == ip and old.get("server_port", 22) == port
+        if body.get("pin", True):
+            if same and old.get("host_key") and not body.get("repin"):
+                o["host_key"] = old["host_key"]
+            else:
+                keys, err = ssh_hostkeys(ip, port)
+                if err:
+                    return {"ok": False, "error": err}
+                o["host_key"] = keys
+        if old is not None:
+            outs[outs.index(old)] = o
+        else:
+            outs.append(o)
+        grp = str(body.get("group") or "").strip()
+        if grp:
+            g = next((x for x in outs if x.get("tag") == grp and x.get("type") in ("selector", "urltest")), None)
+            if g is None:
+                return {"ok": False, "error": f"Группа не найдена: {grp}"}
+            if tag not in (g.get("outbounds") or []):
+                g.setdefault("outbounds", []).append(tag)
+        if body.get("make_final"):
+            route["final"] = tag
+        res = _ssh_apply(cfg)
+        if res.get("ok"):
+            meta[tag] = {"host": host, "pub": pub}
+            save_state(st)
+            res["pub"] = pub
+        return res
+
+
+def _replace_refs_remove(cfg, tag):
+    """Убирает тег из групп (outbounds и default)."""
+    for o in cfg.get("outbounds") or []:
+        if isinstance(o.get("outbounds"), list):
+            o["outbounds"] = [t for t in o["outbounds"] if t != tag]
+        if o.get("default") == tag:
+            o.pop("default")
+
+
+# ---- kill switch
+def ks_parse_allow(v):
+    """Список адресов/подсетей из текста или массива: [(норм. CIDR, None)] или ошибка."""
+    items = v if isinstance(v, list) else re.split(r"[\s,;]+", str(v or ""))
+    out = []
+    for it in items:
+        it = str(it).strip()
+        if not it:
+            continue
+        try:
+            n = str(ipaddress.ip_network(it, strict=False))
+        except ValueError:
+            return None, f"Неверный адрес или подсеть: {it}"
+        if n not in out:
+            out.append(n)
+    return out, None
+
+
+def ks_endpoints(cfg):
+    """[(ip, порт)] SSH-серверов из конфига (доменные имена разрешаются в IP)."""
+    res = []
+    for o in ssh_nodes(cfg):
+        ip, err = ssh_resolve(str(o.get("server") or ""))
+        if ip:
+            ep = (ip, int(o.get("server_port") or 22))
+            if ep not in res:
+                res.append(ep)
+    return res
+
+
+def _ssh_reach(cfg, tag, seen=()):
+    """Тег — SSH-туннель или группа, в которой есть SSH-туннель."""
+    outs = {o.get("tag"): o for o in cfg.get("outbounds") or []}
+    o = outs.get(tag)
+    if not o or tag in seen:
+        return False
+    if o.get("type") == "ssh":
+        return True
+    if o.get("type") in ("selector", "urltest"):
+        return any(_ssh_reach(cfg, m, seen + (tag,)) for m in o.get("outbounds") or [])
+    return False
+
+
+def ks_warnings(cfg):
+    w = []
+    route = cfg.get("route") or {}
+    final = route.get("final")
+    if not ssh_nodes(cfg):
+        w.append("В конфиге нет SSH-туннелей")
+    if not has_tun():
+        w.append("В sing-box не настроен TUN: без него весь интернет будет заблокирован")
+    if final and not _ssh_reach(cfg, final):
+        w.append(f"Основной выход не ведёт к SSH-туннелю (route.final = {final}): весь трафик будет заблокирован")
+    outs = {o.get("tag"): o for o in cfg.get("outbounds") or []}
+    g = outs.get(final) or {}
+    if g.get("type") in ("selector", "urltest"):
+        other = [m for m in g.get("outbounds") or [] if (outs.get(m) or {}).get("type") != "ssh"]
+        if other:
+            w.append("В группе основного выхода есть не-SSH узлы и «direct»: если выбрать такой, интернета не будет "
+                     "(их серверы блокируются, пока не добавлены в «разрешённые адреса»)")
+    direct = [r for r in route.get("rules") or [] if isinstance(r, dict) and r.get("outbound") == "direct"
+              and r.get("ip_cidr") != PRIVATE_NETS]
+    if direct:
+        w.append(f"Правил маршрутизации «напрямую»: {len(direct)}. Они не будут работать: вне локальной сети прямой трафик блокируется")
+    try:
+        ib = next(i for i in cfg.get("inbounds") or [] if i.get("type") == "tun")
+        if not ib.get("interface_name"):
+            w.append("У TUN не задан interface_name: правила привязаны к имени «tun0»")
+    except StopIteration:
+        pass
+    return w
+
+
+def _ks_block(binary, fam, p):
+    """Фрагмент shell: собирает новые цепочки (A/B по очереди), подключает их первыми и только потом убирает старые."""
+    tun = shlex.quote(p["tun"])
+    local = KS_V4_LOCAL if fam == 4 else KS_V6_LOCAL
+    extra = [n for n in p["allow"] if (ipaddress.ip_network(n).version == fam)]
+    eps = [(ip, port) for ip, port in p["endpoints"] if ipaddress.ip_address(ip).version == fam]
+    o = "SBP-KS-O-$NEW"
+    f = "SBP-KS-F-$NEW"
+    L = [f"build{fam}() {{", f'  B="{binary} -w"',
+         '  if $B -S SBP-KS-O-A >/dev/null 2>&1; then NEW=B; OLD=A; else NEW=A; OLD=B; fi',
+         f'  $B -F {o} 2>/dev/null || true; $B -X {o} 2>/dev/null || true',
+         f'  $B -F {f} 2>/dev/null || true; $B -X {f} 2>/dev/null || true',
+         f"  $B -N {o}",
+         f"  $B -A {o} -o lo -j ACCEPT",
+         f"  $B -A {o} -o {tun} -j ACCEPT"]
+    for n in local + extra:
+        L.append(f"  $B -A {o} -d {n} -j ACCEPT")
+    if fam == 4:
+        L.append(f"  $B -A {o} -p udp --sport 68 --dport 67 -j ACCEPT")
+    for ip, port in eps:
+        L.append(f"  $B -A {o} -d {ip} -p tcp --dport {port} -j ACCEPT")
+    L.append(f"  $B -A {o} -j REJECT")
+    L += [f"  $B -N {f}", f"  $B -A {f} -o {tun} -j ACCEPT", f"  $B -A {f} -i {tun} -j ACCEPT"]
+    for n in local + extra:
+        L.append(f"  $B -A {f} -d {n} -j ACCEPT")
+    L.append(f"  $B -A {f} -j REJECT")
+    L += [f"  $B -I OUTPUT 1 -j {o}", f"  $B -I FORWARD 1 -j {f}",
+          '  while $B -D OUTPUT -j SBP-KS-O-$OLD 2>/dev/null; do :; done',
+          '  while $B -D FORWARD -j SBP-KS-F-$OLD 2>/dev/null; do :; done',
+          '  $B -F SBP-KS-O-$OLD 2>/dev/null || true; $B -X SBP-KS-O-$OLD 2>/dev/null || true',
+          '  $B -F SBP-KS-F-$OLD 2>/dev/null || true; $B -X SBP-KS-F-$OLD 2>/dev/null || true', "}"]
+    return "\n".join(L) + "\n"
+
+
+def ks_scripts(p):
+    ipt = shutil.which("iptables") or "iptables"
+    ip6 = shutil.which("ip6tables")
+    hdr = "#!/bin/sh\n# Создано singbox-panel (kill switch). Не редактируйте вручную.\n"
+    up = hdr + "set -e\n" + _ks_block(ipt, 4, p) + "build4\n"
+    if ip6:
+        up += _ks_block(ip6, 6, p) + 'build6 || echo "ip6tables: не удалось применить правила IPv6" >&2\n'
+    down = hdr
+    for b in [ipt] + ([ip6] if ip6 else []):
+        down += (f'B="{b} -w"\nfor X in A B; do\n'
+                 '  while $B -D OUTPUT -j SBP-KS-O-$X 2>/dev/null; do :; done\n'
+                 '  while $B -D FORWARD -j SBP-KS-F-$X 2>/dev/null; do :; done\n'
+                 '  $B -F SBP-KS-O-$X 2>/dev/null; $B -X SBP-KS-O-$X 2>/dev/null\n'
+                 '  $B -F SBP-KS-F-$X 2>/dev/null; $B -X SBP-KS-F-$X 2>/dev/null\ndone\n')
+    return up, down + "exit 0\n"
+
+
+def ks_unit_text():
+    return f"""[Unit]
+Description=singbox-panel: kill switch (блокировка интернета без SSH-туннеля)
+DefaultDependencies=no
+Before=network-pre.target
+Wants=network-pre.target
+RequiresMountsFor={DATA}
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh {KS_DIR}/up.sh
+ExecStop=/bin/sh {KS_DIR}/down.sh
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def _ks_params(cfg, allow):
+    return {"tun": tun_name([i["name"] for i in net_ifaces()]), "allow": allow, "endpoints": ks_endpoints(cfg)}
+
+
+def _ks_write(p):
+    up, down = ks_scripts(p)
+    os.makedirs(KS_DIR, exist_ok=True)
+    for name, text in (("up.sh", up), ("down.sh", down)):
+        path = os.path.join(KS_DIR, name)
+        with open(path, "w") as f:
+            f.write(text)
+        os.chmod(path, 0o755)
+
+
+def ks_sync(cfg=None):
+    """Пересобирает и применяет правила по текущему конфигу (после изменения туннелей). Без разрыва защиты."""
+    ks = load_state().get("killswitch") or {}
+    if not ks.get("enabled"):
+        return True
+    try:
+        cfg = cfg if cfg is not None else _cfg_read()
+    except (OSError, ValueError):
+        return False
+    p = _ks_params(cfg, ks.get("allow") or [])
+    _ks_write(p)
+    return run(["sh", os.path.join(KS_DIR, "up.sh")], timeout=60)[0] == 0
+
+
+def ks_status():
+    ks = load_state().get("killswitch") or {}
+    ipt = shutil.which("iptables")
+    present = bool(ipt) and any(run([ipt, "-w", "-S", f"SBP-KS-O-{x}"])[0] == 0 for x in "AB")
+    try:
+        cfg = _cfg_read()
+    except (OSError, ValueError):
+        cfg = {}
+    return {"ok": True, "enabled": bool(ks.get("enabled")), "rules_present": present,
+            "unit_active": run(["systemctl", "is-active", KS_UNIT])[1].strip() == "active",
+            "allow": ks.get("allow") or [], "tun": tun_name([i["name"] for i in net_ifaces()]),
+            "endpoints": [f"{ip}:{port}" for ip, port in ks_endpoints(cfg)] if cfg else [],
+            "iptables": bool(ipt), "tun_present": has_tun(), "warnings": ks_warnings(cfg) if cfg else []}
+
+
+def ks_enable(body):
+    with LOCK:
+        if not shutil.which("iptables"):
+            rc, out = run(["apt-get", "install", "-y", "-qq", "iptables"], timeout=300)
+            if rc != 0 or not shutil.which("iptables"):
+                return {"ok": False, "error": "Не удалось установить iptables:\n" + out[-400:]}
+        try:
+            cfg = _cfg_read()
+        except (OSError, ValueError) as e:
+            return {"ok": False, "error": f"Не удалось прочитать конфиг: {e}"}
+        if not ssh_nodes(cfg):
+            return {"ok": False, "error": "Сначала добавьте SSH-туннель во вкладке «Подписка»: kill switch пропускает наружу только его"}
+        if not has_tun():
+            return {"ok": False, "error": "В sing-box не включён TUN. Нажмите «Включить TUN» в карточке TUN («Настройки → Сеть») и повторите. Без TUN весь интернет был бы заблокирован"}
+        final = (cfg.get("route") or {}).get("final")
+        if not final or not _ssh_reach(cfg, final):
+            return {"ok": False, "error": "Основной выход (route.final) должен быть SSH-туннелем или группой с туннелем. "
+                                          "Иначе после включения интернета не будет вообще"}
+        allow, err = ks_parse_allow(body.get("allow"))
+        if err:
+            return {"ok": False, "error": err}
+        p = _ks_params(cfg, allow)
+        if not p["endpoints"]:
+            return {"ok": False, "error": "Не удалось определить IP SSH-серверов"}
+        _ks_write(p)
+        with open(os.path.join(SYSTEMD_DIR, KS_UNIT + ".service"), "w") as f:
+            f.write(ks_unit_text())
+        gw_unit = os.path.join(SYSTEMD_DIR, GW_UNIT + ".service")
+        if os.path.exists(gw_unit):               # шлюз при перезапуске вставляет свои правила выше наших — пусть вернёт наши наверх
+            with open(gw_unit, "w") as f:
+                f.write(gw_unit_text())
+        run(["systemctl", "daemon-reload"])
+        run(["systemctl", "enable", KS_UNIT])
+        rc, out = run(["systemctl", "restart", KS_UNIT], timeout=60)
+        if rc != 0:
+            run(["sh", os.path.join(KS_DIR, "down.sh")])
+            return {"ok": False, "error": "Не удалось применить правила:\n" + out[-500:]}
+        st = load_state()
+        st["killswitch"] = {"enabled": True, "allow": allow, "since": int(time.time())}
+        st["direct_fallback"] = False          # «прямой режим» при остановке sing-box противоречит kill switch
+        save_state(st)
+        fb_release()
+        return {"ok": True, "message": "Kill switch включён: без SSH-туннеля интернета нет", **ks_status()}
+
+
+def ks_disable():
+    with LOCK:
+        run(["systemctl", "disable", "--now", KS_UNIT], timeout=60)
+        down = os.path.join(KS_DIR, "down.sh")
+        if os.path.exists(down):
+            run(["sh", down])                      # на случай, если ExecStop не отработал
+        for f in (os.path.join(SYSTEMD_DIR, KS_UNIT + ".service"), os.path.join(KS_DIR, "up.sh"), down):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+        run(["systemctl", "daemon-reload"])
+        st = load_state()
+        st.pop("killswitch", None)
+        save_state(st)
+        return {"ok": True, "message": "Kill switch выключен, правила убраны", **ks_status()}
+
+
+@app.get("/api/killswitch")
+def ks_get(user: str = Depends(auth)):
+    return ks_status()
+
+
+@app.post("/api/killswitch")
+def ks_set(body: dict, user: str = Depends(auth)):
+    act = body.get("action")
+    if act == "enable":
+        return ks_enable(body)
+    if act == "disable":
+        return ks_disable()
+    raise HTTPException(400, "Недопустимое действие")
+
+
 # ------------------------------------------------ доступ к самой панели (LAN)
 def effective_host():
     return HOST if load_state().get("web_lan", True) else "127.0.0.1"
@@ -5938,7 +6460,7 @@ def set_webaccess(body: dict, user: str = Depends(auth)):
 
 
 def cli(args):
-    """singbox-panel lan on|off|status  /  p2p on|off|status  /  gateway off — запасной выход из консоли."""
+    """singbox-panel lan on|off|status  /  p2p on|off|status  /  gateway off  /  killswitch off|status — запасной выход из консоли."""
     if args[:1] == ["lan"] and args[1:2] in (["on"], ["off"], ["status"]):
         st = load_state()
         if args[1] == "status":
@@ -5970,6 +6492,13 @@ def cli(args):
         return 0 if res.get("ok") else 1
     if args[:2] == ["gateway", "off"]:
         print(gateway_disable()["message"])
+        return 0
+    if args[:1] == ["killswitch"] and args[1:2] in (["off"], ["status"]):
+        if args[1] == "status":
+            ks = ks_status()
+            print("Kill switch:", "включён" if ks["enabled"] else "выключен", "| правила:", "на месте" if ks["rules_present"] else "нет")
+            return 0
+        print(ks_disable()["message"])
         return 0
     print(cli.__doc__)
     return 2
