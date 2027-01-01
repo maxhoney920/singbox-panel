@@ -1,3 +1,9 @@
+## 2.10.3
+- Universal Kill switch: works without SSH with regular proxy outbounds (VLESS, VMess, Trojan, Shadowsocks, Hysteria/Hysteria2, TUIC, SOCKS, HTTP, SSH, WireGuard and other supported types with identifiable server addresses); supports selector/urltest groups and panel-managed Xray XHTTP nodes. IPv4 and IPv6, TCP and UDP according to the transport.
+- Only configured server IPs and ports, TUN, local networks and explicit exceptions are allowed. Direct internet outbounds are not permitted. Hostnames resolve to A/AAAA on enable or reapply; changed IPs may require reapplying. DNS needs a resolver reachable via the tunnel or LAN. Unknown and arbitrary local proxies do not get automatic exceptions.
+- Panel configuration changes synchronize rules before restarting; old exceptions are removed after success, with rollback on failure. If Kill switch was already enabled in 2.10.2, reapply it. Both iptables and ip6tables are required; rule updates do not restart the Kill switch service.
+- Test on a separate device with console access; LAN and explicitly allowed addresses remain exceptions.
+
 ## 2.10.2
 - SSH tunnels: a new card in the Subscription tab. Add, edit and delete tunnels right in the panel (the "ssh" outbound in sing-box, requires sing-box 1.6+). Sign in with a password, your own private key, or a newly generated key (the public key is shown for authorized_keys). The server address is written to the config as an IP and the server host key is pinned when the tunnel is added (can be turned off). A tunnel can be added to a group and made the main exit (route.final).
   - SSH carries TCP only: UDP (QUIC, voice calls) does not go through the tunnel, and DNS must go over TCP or DoH through the tunnel.
