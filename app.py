@@ -1216,6 +1216,22 @@ def apply_config(text, mode="apply"):
         if mode == "check":
             return {"ok": True, "message": "Конфиг корректен"}
 
+        # The firewall must follow every configuration writer (routing, subscriptions,
+        # SSH, and raw JSON), not only the SSH form. Keep the old endpoints until restart succeeds.
+        ks = load_state().get("killswitch") or {}
+        old_plan = new_plan = None
+        if ks.get("enabled"):
+            try:
+                old_plan = _ks_saved() or _ks_params(_cfg_read(), ks.get("allow") or [])
+                new_plan = _ks_params(cfg, ks.get("allow") or [], old_plan)
+            except (OSError, ValueError):
+                return {"ok": False, "error": "Не удалось подготовить правила Kill switch"}
+            if not new_plan["valid"]:
+                return {"ok": False, "error": "Основной выход должен вести к доступному прокси-серверу"}
+            if new_plan["tun"] != old_plan["tun"]:
+                return {"ok": False, "error": "Нельзя менять интерфейс TUN при включённом Kill switch"}
+            if mode == "save" and new_plan["endpoints"] != old_plan["endpoints"] and _active():
+                return {"ok": False, "error": "При включённом Kill switch изменение серверов требует применения с перезапуском"}
         os.makedirs(BACKUPS, exist_ok=True)
         bk_name = None
         mode_bits = 0o600
@@ -1227,7 +1243,20 @@ def apply_config(text, mode="apply"):
         with open(new_path, "w") as f:
             f.write(pretty)
         os.chmod(new_path, mode_bits)
-        os.replace(new_path, CONFIG)
+
+        changed = new_plan is not None and (new_plan != old_plan or _ks_saved() is None)
+        if changed:
+            union = dict(new_plan)
+            union["endpoints"] = [list(x) for x in sorted({tuple(x) for x in old_plan["endpoints"] + new_plan["endpoints"]})]
+            if not _ks_install(union):
+                os.remove(new_path)
+                return {"ok": False, "error": "Не удалось обновить правила Kill switch"}
+        try:
+            os.replace(new_path, CONFIG)
+        except OSError:
+            if changed:
+                _ks_install(old_plan)
+            raise
         for old in _backup_list()[BACKUP_KEEP:]:
             try:
                 os.remove(os.path.join(BACKUPS, old))
@@ -1235,6 +1264,11 @@ def apply_config(text, mode="apply"):
                 pass
 
         if mode == "save":
+            if changed and not _ks_install(new_plan):
+                if bk_name:
+                    shutil.copy2(os.path.join(BACKUPS, bk_name), CONFIG)
+                _ks_install(old_plan)
+                return {"ok": False, "error": "Не удалось обновить правила Kill switch"}
             return {"ok": True, "message": "Сохранено. Служба не перезапускалась"}
 
         rc, out = run(["systemctl", "restart", SERVICE], timeout=60)
@@ -1245,16 +1279,19 @@ def apply_config(text, mode="apply"):
             if good:
                 time.sleep(2)
                 good = _active()
-        if good:
+        if good and (not changed or _ks_install(new_plan)):
             return {"ok": True, "message": "Применено, служба работает"}
 
-        # откат
+        # rollback both config and firewall, even when the daemon started but the
+        # final firewall update failed. Never call down.sh during a reconfiguration.
         tail = run(["journalctl", "-u", SERVICE, "-n", "15", "--no-pager"])[1]
-        msg = "Служба не запустилась с новым конфигом"
+        msg = "Не удалось обновить правила Kill switch" if good else "Служба не запустилась с новым конфигом"
         if bk_name:
             shutil.copy2(os.path.join(BACKUPS, bk_name), CONFIG)
             run(["systemctl", "restart", SERVICE], timeout=60)
             msg += ", прежний конфиг восстановлен"
+        if changed and not _ks_install(old_plan):
+            msg += ". Не удалось восстановить прежние правила Kill switch"
         return {"ok": False, "error": f"{msg}\n\n{tail}"}
 
 
@@ -1738,7 +1775,7 @@ def update_subscriptions(sids=None, restart=True, dry=False, auto=False):
                 raise ValueError("Обновление отменено: после него пропали серверы, на которые ведут правила маршрутизации: "
                                  + ", ".join(broken) + ". Измените эти правила (вкладка «Маршрутизация») или направьте их в группу.")
             xerr = xray_commit(st, cfg, loaded)             # конфиг и служба Xray, правило «Xray напрямую» в sing-box
-            if auto and json.dumps(cfg, sort_keys=True) == before:
+            if auto and json.dumps(cfg, sort_keys=True) == before and not (load_state().get("killswitch") or {}).get("enabled"):
                 for L in loaded:
                     L["sub"]["last_update"], L["sub"]["last_error"] = time.time(), ""
                 save_state(st)
@@ -5069,7 +5106,11 @@ $IPT -t nat -I POSTROUTING 1 -j SBP-GW
 $IPT -N SBP-GW-FWD
 $IPT -A SBP-GW-FWD -s {sub} -j ACCEPT
 $IPT -A SBP-GW-FWD -d {sub} -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
-$IPT -I FORWARD 1 -j SBP-GW-FWD
+if $IPT -C FORWARD -j SBP-KS-F-A 2>/dev/null || $IPT -C FORWARD -j SBP-KS-F-B 2>/dev/null; then
+  $IPT -A FORWARD -j SBP-GW-FWD
+else
+  $IPT -I FORWARD 1 -j SBP-GW-FWD
+fi
 $IPT -t mangle -N SBP-GW-MSS
 $IPT -t mangle -A SBP-GW-MSS -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 $IPT -t mangle -I FORWARD 1 -j SBP-GW-MSS
@@ -5917,7 +5958,7 @@ def sbproxy_set(body: dict, user: str = Depends(auth)):
 
 # ------------------------------------------------ SSH-туннели (outbound «ssh» в sing-box) и kill switch
 # SSH-туннель — это обычный outbound sing-box с type=ssh (только TCP). Kill switch — правила iptables,
-# которые не зависят от sing-box: наружу разрешён только трафик в TUN, в локальные сети и на IP:порт SSH-серверов.
+# которые не зависят от sing-box: наружу разрешён только трафик в TUN, локальные сети и на IP:порт прокси-серверов.
 # Если туннель упал или sing-box остановлен — всё остальное блокируется, интернета нет.
 SSH_PREFIX = "ssh-"
 SSH_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
@@ -6003,16 +6044,7 @@ def ssh_view(cfg):
 
 
 def _ssh_apply(cfg):
-    """Сохраняет конфиг с проверкой и перезапуском. Если kill switch включён, сначала разрешает новые адреса, потом
-    (и после отката тоже) приводит правила в соответствие с тем, что реально лежит в конфиге."""
-    ks_on = bool((load_state().get("killswitch") or {}).get("enabled"))
-    if ks_on:
-        ks_sync(cfg)
-    try:
-        return apply_config(json.dumps(cfg), "apply")
-    finally:
-        if ks_on:
-            ks_sync()
+    return apply_config(json.dumps(cfg), "apply")
 
 
 @app.get("/api/ssh")
@@ -6176,6 +6208,8 @@ def ks_parse_allow(v):
         if not it:
             continue
         try:
+            if "%" in it:
+                raise ValueError("scoped address")
             n = str(ipaddress.ip_network(it, strict=False))
         except ValueError:
             return None, f"Неверный адрес или подсеть: {it}"
@@ -6184,58 +6218,198 @@ def ks_parse_allow(v):
     return out, None
 
 
-def ks_endpoints(cfg):
-    """[(ip, порт)] SSH-серверов из конфига (доменные имена разрешаются в IP)."""
-    res = []
-    for o in ssh_nodes(cfg):
-        ip, err = ssh_resolve(str(o.get("server") or ""))
-        if ip:
-            ep = (ip, int(o.get("server_port") or 22))
-            if ep not in res:
-                res.append(ep)
-    return res
+# Only known proxy/tunnel types can create WAN exceptions. Direct, DNS, reject,
+# unknown/custom types and unrecognised local relays never open arbitrary destinations.
+KS_TCP = {"ssh", "http", "shadowtls", "anytls", "naive"}
+KS_UDP = {"hysteria", "hysteria2", "tuic", "wireguard"}
+KS_BOTH = {"shadowsocks", "shadowsocksr", "socks"}
+KS_STREAM = {"vless", "vmess", "trojan"}
+KS_GROUPS = {"selector", "urltest"}
 
 
-def _ssh_reach(cfg, tag, seen=()):
-    """Тег — SSH-туннель или группа, в которой есть SSH-туннель."""
-    outs = {o.get("tag"): o for o in cfg.get("outbounds") or []}
-    o = outs.get(tag)
-    if not o or tag in seen:
+def _ks_port(value):
+    """Numeric port or explicitly configured range; never interpolate raw shell text."""
+    if isinstance(value, bool):
+        return None
+    parts = str(value).split(":")
+    if len(parts) not in (1, 2) or not all(re.fullmatch(r"[0-9]{1,5}", x) for x in parts):
+        return None
+    nums = [int(x) for x in parts]
+    if not 1 <= nums[0] <= nums[-1] <= 65535:
+        return None
+    return ":".join(str(x) for x in nums)
+
+
+def _ks_addr(value):
+    try:
+        # Scoped IPv6 values are not portable iptables destinations.
+        if "%" in value:
+            return None
+        ip = ipaddress.ip_address(value)
+        return None if ip.is_unspecified or ip.is_multicast else str(ip)
+    except (ValueError, TypeError):
+        return None
+
+
+def _ks_resolve(host):
+    host = str(host).strip().strip("[]")
+    ip = _ks_addr(host)
+    if ip:
+        return [ip]
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,253}", host) or host.startswith("-") or re.fullmatch(r"[0-9.]+", host):
+        return []
+    try:
+        return sorted({ip for ip in (_ks_addr(x[4][0]) for x in socket.getaddrinfo(host, None)) if ip})
+    except (OSError, ValueError):
+        return []
+
+
+def _ks_xray_servers():
+    """Only panel-generated Xray loopback SOCKS mappings, read from the actual config."""
+    try:
+        with open(XRAY_CFG, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    inports = {i.get("port") for i in cfg.get("inbounds", [])
+               if i.get("protocol") == "socks" and i.get("listen") == "127.0.0.1"
+               and i.get("tag") == "in-" + str(i.get("port"))}
+    return {port: [(v.get("address"), v.get("port")) for o in cfg.get("outbounds", [])
+                   if o.get("tag") == "out-" + str(port) and o.get("protocol") == "vless"
+                   for v in (o.get("settings") or {}).get("vnext", [])]
+            for port in inports}
+
+
+def _ks_specs(cfg):
+    """{tag: [(host, port, transport)]}. Transport is the physical connection, not payload UDP."""
+    specs, unsupported = {}, []
+    xray = _ks_xray_servers()
+    for o in (cfg.get("outbounds") or []) + (cfg.get("endpoints") or []):
+        if not isinstance(o, dict) or not o.get("tag"):
+            continue
+        tag, typ = o["tag"], o.get("type")
+        if typ in KS_GROUPS or typ in ("direct", "block", "dns", "reject"):
+            continue
+        if typ in KS_TCP:
+            protos = ("tcp",)
+        elif typ in KS_UDP:
+            protos = ("udp",)
+        elif typ in KS_BOTH:
+            protos = ("tcp", "udp")
+        elif typ in KS_STREAM:
+            protos = ("udp",) if (o.get("transport") or {}).get("type") == "quic" else ("tcp",)
+        else:
+            unsupported.append(tag)
+            continue
+        peers = (o.get("peers") or []) if typ == "wireguard" else []
+        servers = [(o.get("server"), o.get("server_port") or (22 if typ == "ssh" else None))]
+        if typ == "wireguard":
+            servers += [(v.get("address") or v.get("server"), v.get("port") or v.get("server_port"))
+                        for v in peers if isinstance(v, dict)]
+        if typ in ("hysteria", "hysteria2"):
+            servers += [(o.get("server"), port) for port in o.get("server_ports") or []]
+        if typ == "socks" and o.get("server") == "127.0.0.1":
+            # A local SOCKS socket is not proof of an upstream tunnel. Only use
+            # Xray mappings managed by the panel; arbitrary local relays need manual rules.
+            servers = xray.get(o.get("server_port"), [])
+            protos = ("tcp", "udp")  # XHTTP can use either TCP or HTTP/3.
+        elif str(o.get("server") or "").lower() in ("localhost", "localhost.") or (
+                _ks_addr(str(o.get("server") or "")) and ipaddress.ip_address(o["server"]).is_loopback):
+            unsupported.append(tag)
+            continue
+        vals = [(str(host).strip().strip("[]"), _ks_port(port), proto)
+                for host, port in servers if host and _ks_port(port) for proto in protos]
+        if vals:
+            specs[tag] = vals
+        else:
+            unsupported.append(tag)
+    return specs, unsupported
+
+
+def _ks_reachable(cfg, tag, usable, seen=()):
+    if tag in seen:
         return False
-    if o.get("type") == "ssh":
+    if tag in usable:
         return True
-    if o.get("type") in ("selector", "urltest"):
-        return any(_ssh_reach(cfg, m, seen + (tag,)) for m in o.get("outbounds") or [])
-    return False
+    o = next((o for o in cfg.get("outbounds") or [] if o.get("tag") == tag), {})
+    return o.get("type") in KS_GROUPS and any(_ks_reachable(cfg, m, usable, seen + (tag,))
+                                             for m in o.get("outbounds") or [])
 
 
-def ks_warnings(cfg):
+def _ks_saved():
+    try:
+        with open(os.path.join(KS_DIR, "plan.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _ks_params(cfg, allow, previous=None, refresh=False):
+    """Resolve all unique hosts; keep only the previous IPs of an unchanged host on DNS failure."""
+    specs, unsupported = _ks_specs(cfg)
+    hosts = sorted({h for vals in specs.values() for h, _, _ in vals})
+    cached = (previous or {}).get("hosts", {})
+    resolved = {}
+    pending = []
+    for h in hosts:
+        literal = _ks_addr(h)
+        if literal:
+            resolved[h] = [literal]
+        elif not refresh and cached.get(h):
+            resolved[h] = cached[h]
+        else:
+            pending.append(h)
+    if pending:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            for h, ips in zip(pending, pool.map(_ks_resolve, pending)):
+                resolved[h] = ips or cached.get(h, [])
+    eps, usable, missing = set(), set(), []
+    for tag, vals in specs.items():
+        valid = [(ip, port, proto) for h, port, proto in vals for ip in resolved.get(h, []) if _ks_addr(ip)]
+        if valid:
+            usable.add(tag)
+            eps.update(valid)
+        else:
+            missing.append(tag)
+    tuns = [i for i in cfg.get("inbounds") or [] if i.get("type") == "tun"]
+    tun = TUN or (tuns[0].get("interface_name") if tuns else None) or tun_name([])
+    final = (cfg.get("route") or {}).get("final")
+    # An omitted route.final uses the first outbound, as in sing-box.
+    if not final and cfg.get("outbounds"):
+        final = cfg["outbounds"][0].get("tag")
+    return {"tun": tun, "allow": allow, "endpoints": [list(x) for x in sorted(eps)], "hosts": resolved,
+            "usable": sorted(usable), "missing": sorted(set(missing + unsupported)), "final": final,
+            "valid": bool(tuns) and bool(re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", tun))
+                     and bool(eps) and _ks_reachable(cfg, final, usable)}
+
+
+def ks_endpoints(cfg):
+    return _ks_params(cfg, [], _ks_saved())["endpoints"]
+
+
+def ks_warnings(cfg, plan=None):
     w = []
     route = cfg.get("route") or {}
-    final = route.get("final")
-    if not ssh_nodes(cfg):
-        w.append("В конфиге нет SSH-туннелей")
-    if not has_tun():
+    specs, unsupported = _ks_specs(cfg)
+    final = route.get("final") or ((cfg.get("outbounds") or [{}])[0].get("tag"))
+    usable = set(plan["usable"]) if plan else set(specs)
+    if not specs:
+        w.append("В конфиге нет поддерживаемых прокси-выходов")
+    if not any(i.get("type") == "tun" for i in cfg.get("inbounds") or []):
         w.append("В sing-box не настроен TUN: без него весь интернет будет заблокирован")
-    if final and not _ssh_reach(cfg, final):
-        w.append(f"Основной выход не ведёт к SSH-туннелю (route.final = {final}): весь трафик будет заблокирован")
-    outs = {o.get("tag"): o for o in cfg.get("outbounds") or []}
-    g = outs.get(final) or {}
-    if g.get("type") in ("selector", "urltest"):
-        other = [m for m in g.get("outbounds") or [] if (outs.get(m) or {}).get("type") != "ssh"]
-        if other:
-            w.append("В группе основного выхода есть не-SSH узлы и «direct»: если выбрать такой, интернета не будет "
-                     "(их серверы блокируются, пока не добавлены в «разрешённые адреса»)")
+    if not _ks_reachable(cfg, final, usable):
+        w.append("Основной выход должен вести к доступному прокси-серверу")
+    missing = (plan or {}).get("missing", unsupported)
+    if missing:
+        w.append("Узлы без определяемого адреса или неподдерживаемые узлы: " + ", ".join(missing))
+    g = next((o for o in cfg.get("outbounds") or [] if o.get("tag") == final), {})
+    if g.get("type") in KS_GROUPS and any(not _ks_reachable(cfg, tag, usable) for tag in g.get("outbounds") or []):
+        w.append("Некоторые узлы группы, включая прямой выход, могут быть заблокированы")
     direct = [r for r in route.get("rules") or [] if isinstance(r, dict) and r.get("outbound") == "direct"
               and r.get("ip_cidr") != PRIVATE_NETS]
     if direct:
         w.append(f"Правил маршрутизации «напрямую»: {len(direct)}. Они не будут работать: вне локальной сети прямой трафик блокируется")
-    try:
-        ib = next(i for i in cfg.get("inbounds") or [] if i.get("type") == "tun")
-        if not ib.get("interface_name"):
-            w.append("У TUN не задан interface_name: правила привязаны к имени «tun0»")
-    except StopIteration:
-        pass
+    w.append("Доменные адреса серверов обновляются при повторном применении Kill switch. DNS должен быть доступен через туннель или локальную сеть")
     return w
 
 
@@ -6244,11 +6418,18 @@ def _ks_block(binary, fam, p):
     tun = shlex.quote(p["tun"])
     local = KS_V4_LOCAL if fam == 4 else KS_V6_LOCAL
     extra = [n for n in p["allow"] if (ipaddress.ip_network(n).version == fam)]
-    eps = [(ip, port) for ip, port in p["endpoints"] if ipaddress.ip_address(ip).version == fam]
+    eps = [(ip, port, proto) for ip, port, proto in p["endpoints"] if ipaddress.ip_address(ip).version == fam]
     o = "SBP-KS-O-$NEW"
     f = "SBP-KS-F-$NEW"
     L = [f"build{fam}() {{", f'  B="{binary} -w"',
-         '  if $B -S SBP-KS-O-A >/dev/null 2>&1; then NEW=B; OLD=A; else NEW=A; OLD=B; fi',
+         '  if $B -C OUTPUT -j SBP-KS-O-A 2>/dev/null && $B -C FORWARD -j SBP-KS-F-A 2>/dev/null; then NEW=B; OLD=A',
+         '  elif $B -C OUTPUT -j SBP-KS-O-B 2>/dev/null && $B -C FORWARD -j SBP-KS-F-B 2>/dev/null; then NEW=A; OLD=B',
+         '  elif $B -C OUTPUT -j SBP-KS-O-A 2>/dev/null || $B -C OUTPUT -j SBP-KS-O-B 2>/dev/null || $B -C FORWARD -j SBP-KS-F-A 2>/dev/null || $B -C FORWARD -j SBP-KS-F-B 2>/dev/null; then return 1',
+         '  else NEW=A; OLD=B; fi',
+         # If both generations are attached after interruption, the retained old one
+         # still protects both chains while cleaning up the other generation.
+         f'  while $B -D OUTPUT -j {o} 2>/dev/null; do :; done',
+         f'  while $B -D FORWARD -j {f} 2>/dev/null; do :; done',
          f'  $B -F {o} 2>/dev/null || true; $B -X {o} 2>/dev/null || true',
          f'  $B -F {f} 2>/dev/null || true; $B -X {f} 2>/dev/null || true',
          f"  $B -N {o}",
@@ -6258,10 +6439,10 @@ def _ks_block(binary, fam, p):
         L.append(f"  $B -A {o} -d {n} -j ACCEPT")
     if fam == 4:
         L.append(f"  $B -A {o} -p udp --sport 68 --dport 67 -j ACCEPT")
-    for ip, port in eps:
-        L.append(f"  $B -A {o} -d {ip} -p tcp --dport {port} -j ACCEPT")
+    for ip, port, proto in eps:
+        L.append(f"  $B -A {o} -d {ip} -p {proto} --dport {port} -j ACCEPT")
     L.append(f"  $B -A {o} -j REJECT")
-    L += [f"  $B -N {f}", f"  $B -A {f} -o {tun} -j ACCEPT", f"  $B -A {f} -i {tun} -j ACCEPT"]
+    L += [f"  $B -N {f}", f"  $B -A {f} -o {tun} -j ACCEPT"]
     for n in local + extra:
         L.append(f"  $B -A {f} -d {n} -j ACCEPT")
     L.append(f"  $B -A {f} -j REJECT")
@@ -6275,11 +6456,12 @@ def _ks_block(binary, fam, p):
 
 def ks_scripts(p):
     ipt = shutil.which("iptables") or "iptables"
-    ip6 = shutil.which("ip6tables")
+    ip6 = shutil.which("ip6tables") or "ip6tables"
     hdr = "#!/bin/sh\n# Создано singbox-panel (kill switch). Не редактируйте вручную.\n"
+    hdr += f"exec 9>{shlex.quote(os.path.join(KS_DIR, 'rules.lock'))}\nflock -x 9 || exit 1\n"
     up = hdr + "set -e\n" + _ks_block(ipt, 4, p) + "build4\n"
     if ip6:
-        up += _ks_block(ip6, 6, p) + 'build6 || echo "ip6tables: не удалось применить правила IPv6" >&2\n'
+        up += _ks_block(ip6, 6, p) + "build6\n"
     down = hdr
     for b in [ipt] + ([ip6] if ip6 else []):
         down += (f'B="{b} -w"\nfor X in A B; do\n'
@@ -6292,7 +6474,7 @@ def ks_scripts(p):
 
 def ks_unit_text():
     return f"""[Unit]
-Description=singbox-panel: kill switch (блокировка интернета без SSH-туннеля)
+Description=singbox-panel: kill switch (блокировка прямого доступа в интернет)
 DefaultDependencies=no
 Before=network-pre.target
 Wants=network-pre.target
@@ -6309,92 +6491,132 @@ WantedBy=multi-user.target
 """
 
 
-def _ks_params(cfg, allow):
-    return {"tun": tun_name([i["name"] for i in net_ifaces()]), "allow": allow, "endpoints": ks_endpoints(cfg)}
-
-
 def _ks_write(p):
     up, down = ks_scripts(p)
     os.makedirs(KS_DIR, exist_ok=True)
     for name, text in (("up.sh", up), ("down.sh", down)):
         path = os.path.join(KS_DIR, name)
-        with open(path, "w") as f:
+        with open(path + ".tmp", "w") as f:
             f.write(text)
-        os.chmod(path, 0o755)
+        os.chmod(path + ".tmp", 0o755)
+        os.replace(path + ".tmp", path)
 
 
-def ks_sync(cfg=None):
-    """Пересобирает и применяет правила по текущему конфигу (после изменения туннелей). Без разрыва защиты."""
+def _ks_save_plan(p):
+    path = os.path.join(KS_DIR, "plan.json")
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(p, f, ensure_ascii=False)
+    os.replace(path + ".tmp", path)
+
+
+def _ks_install(p):
+    """Update an active firewall without systemctl restart/ExecStop; restore old scripts on failure."""
+    paths = [os.path.join(KS_DIR, name) for name in ("up.sh", "down.sh")]
+    old = {}
+    for path in paths:
+        try:
+            with open(path) as f:
+                old[path] = f.read()
+        except OSError:
+            pass
+    _ks_write(p)
+    rc, out = run(["sh", paths[0]], timeout=60)
+    if rc == 0:
+        _ks_save_plan(p)
+        return True
+    # If IPv4 succeeded before IPv6 failed, return to the last stored policy.
+    for path, text in old.items():
+        with open(path + ".tmp", "w") as f:
+            f.write(text)
+        os.chmod(path + ".tmp", 0o755)
+        os.replace(path + ".tmp", path)
+    if paths[0] in old:
+        run(["sh", paths[0]], timeout=60)
+    return False
+
+
+def ks_sync(cfg=None, refresh=False):
+    """Refresh active rules for the config read from disk, including all proxy types."""
     ks = load_state().get("killswitch") or {}
     if not ks.get("enabled"):
         return True
     try:
         cfg = cfg if cfg is not None else _cfg_read()
+        p = _ks_params(cfg, ks.get("allow") or [], _ks_saved(), refresh)
     except (OSError, ValueError):
         return False
-    p = _ks_params(cfg, ks.get("allow") or [])
-    _ks_write(p)
-    return run(["sh", os.path.join(KS_DIR, "up.sh")], timeout=60)[0] == 0
+    return p["valid"] and _ks_install(p)
 
 
 def ks_status():
     ks = load_state().get("killswitch") or {}
-    ipt = shutil.which("iptables")
-    present = bool(ipt) and any(run([ipt, "-w", "-S", f"SBP-KS-O-{x}"])[0] == 0 for x in "AB")
+    binaries = [shutil.which("iptables"), shutil.which("ip6tables")]
+    present = all(b and all(any(run([b, "-w", "-C", chain, "-j", f"SBP-KS-{prefix}-{x}"])[0] == 0
+                                for x in "AB") for chain, prefix in (("OUTPUT", "O"), ("FORWARD", "F")))
+                  for b in binaries)
     try:
         cfg = _cfg_read()
     except (OSError, ValueError):
         cfg = {}
+    plan = _ks_saved() if ks.get("enabled") else None
+    warnings = ks_warnings(cfg, plan) if cfg else []
+    if ks.get("enabled") and not plan:
+        warnings.append("Примените Kill switch заново для обновления правил")
     return {"ok": True, "enabled": bool(ks.get("enabled")), "rules_present": present,
             "unit_active": run(["systemctl", "is-active", KS_UNIT])[1].strip() == "active",
-            "allow": ks.get("allow") or [], "tun": tun_name([i["name"] for i in net_ifaces()]),
-            "endpoints": [f"{ip}:{port}" for ip, port in ks_endpoints(cfg)] if cfg else [],
-            "iptables": bool(ipt), "tun_present": has_tun(), "warnings": ks_warnings(cfg) if cfg else []}
+            "allow": ks.get("allow") or [], "tun": (plan or {}).get("tun") or tun_name([]),
+            "endpoints": [f"{'['+ip+']' if ':' in ip else ip}:{port}/{proto}" for ip, port, proto in (plan or {}).get("endpoints", [])],
+            "iptables": all(binaries), "tun_present": has_tun(), "warnings": warnings}
 
 
 def ks_enable(body):
     with LOCK:
-        if not shutil.which("iptables"):
+        if not all(shutil.which(x) for x in ("iptables", "ip6tables")):
             rc, out = run(["apt-get", "install", "-y", "-qq", "iptables"], timeout=300)
-            if rc != 0 or not shutil.which("iptables"):
-                return {"ok": False, "error": "Не удалось установить iptables:\n" + out[-400:]}
+            if rc != 0 or not all(shutil.which(x) for x in ("iptables", "ip6tables")):
+                return {"ok": False, "error": "Для Kill switch необходимы iptables и ip6tables"}
         try:
             cfg = _cfg_read()
         except (OSError, ValueError) as e:
             return {"ok": False, "error": f"Не удалось прочитать конфиг: {e}"}
-        if not ssh_nodes(cfg):
-            return {"ok": False, "error": "Сначала добавьте SSH-туннель во вкладке «Подписка»: kill switch пропускает наружу только его"}
-        if not has_tun():
-            return {"ok": False, "error": "В sing-box не включён TUN. Нажмите «Включить TUN» в карточке TUN («Настройки → Сеть») и повторите. Без TUN весь интернет был бы заблокирован"}
-        final = (cfg.get("route") or {}).get("final")
-        if not final or not _ssh_reach(cfg, final):
-            return {"ok": False, "error": "Основной выход (route.final) должен быть SSH-туннелем или группой с туннелем. "
-                                          "Иначе после включения интернета не будет вообще"}
         allow, err = ks_parse_allow(body.get("allow"))
         if err:
             return {"ok": False, "error": err}
-        p = _ks_params(cfg, allow)
-        if not p["endpoints"]:
-            return {"ok": False, "error": "Не удалось определить IP SSH-серверов"}
-        _ks_write(p)
+        p = _ks_params(cfg, allow, _ks_saved(), refresh=True)
+        if not any(i.get("type") == "tun" for i in cfg.get("inbounds") or []):
+            return {"ok": False, "error": "В sing-box не включён TUN. Нажмите «Включить TUN» в карточке TUN («Настройки → Сеть») и повторите. Без TUN весь интернет был бы заблокирован"}
+        if not p["valid"]:
+            return {"ok": False, "error": "Основной выход должен вести к доступному прокси-серверу"}
+        st = load_state()
+        already = bool((st.get("killswitch") or {}).get("enabled"))
         with open(os.path.join(SYSTEMD_DIR, KS_UNIT + ".service"), "w") as f:
             f.write(ks_unit_text())
         gw_unit = os.path.join(SYSTEMD_DIR, GW_UNIT + ".service")
-        if os.path.exists(gw_unit):               # шлюз при перезапуске вставляет свои правила выше наших — пусть вернёт наши наверх
+        if os.path.exists(gw_unit):
             with open(gw_unit, "w") as f:
                 f.write(gw_unit_text())
         run(["systemctl", "daemon-reload"])
-        run(["systemctl", "enable", KS_UNIT])
-        rc, out = run(["systemctl", "restart", KS_UNIT], timeout=60)
+        rc, out = run(["systemctl", "enable", KS_UNIT])
         if rc != 0:
-            run(["sh", os.path.join(KS_DIR, "down.sh")])
-            return {"ok": False, "error": "Не удалось применить правила:\n" + out[-500:]}
-        st = load_state()
+            return {"ok": False, "error": "Не удалось включить службу Kill switch: " + out[-400:]}
+        if already:
+            if not _ks_install(p):
+                return {"ok": False, "error": "Не удалось обновить правила Kill switch"}
+            if run(["systemctl", "start", KS_UNIT], timeout=60)[0] != 0:
+                return {"ok": False, "error": "Не удалось включить службу Kill switch: "}
+        else:
+            _ks_write(p)
+            rc, out = run(["systemctl", "start", KS_UNIT], timeout=60)
+            if rc != 0:
+                run(["sh", os.path.join(KS_DIR, "down.sh")])
+                run(["systemctl", "disable", KS_UNIT])
+                return {"ok": False, "error": "Не удалось применить правила:\n" + out[-500:]}
+            _ks_save_plan(p)
         st["killswitch"] = {"enabled": True, "allow": allow, "since": int(time.time())}
-        st["direct_fallback"] = False          # «прямой режим» при остановке sing-box противоречит kill switch
+        st["direct_fallback"] = False
         save_state(st)
         fb_release()
-        return {"ok": True, "message": "Kill switch включён: без SSH-туннеля интернета нет", **ks_status()}
+        return {**ks_status(), "ok": True, "message": "Kill switch включён: прямой доступ в интернет заблокирован"}
 
 
 def ks_disable():
@@ -6403,7 +6625,7 @@ def ks_disable():
         down = os.path.join(KS_DIR, "down.sh")
         if os.path.exists(down):
             run(["sh", down])                      # на случай, если ExecStop не отработал
-        for f in (os.path.join(SYSTEMD_DIR, KS_UNIT + ".service"), os.path.join(KS_DIR, "up.sh"), down):
+        for f in (os.path.join(SYSTEMD_DIR, KS_UNIT + ".service"), os.path.join(KS_DIR, "up.sh"), os.path.join(KS_DIR, "plan.json"), down):
             try:
                 os.remove(f)
             except OSError:

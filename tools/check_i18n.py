@@ -92,9 +92,11 @@ def main():
             print("ВНИМАНИЕ: базовая версия не найдена (нет git, I18N_BASE и origin/main), поэтому проверяется весь файл, "
                   "включая старые строки без перевода. Задайте базу: tools/ci.sh --base <ref>")
         if bh:
-            ph = [p for p in ph if p not in set(pieces_html(bh))]
+            old_html = set(pieces_html(bh))
+            ph = [p for p in ph if p not in old_html]
         if bp:
-            pp = [p for p in pp if p not in set(pieces_py(bp))]
+            old_py = set(pieces_py(bp))
+            pp = [p for p in pp if p not in old_py]
     bad = [("index.html", p) for p in uncovered(ph, rx)] + [("app.py", p) for p in uncovered(pp, rx)]
     for f, p in bad:
         print(f"нет перевода [{f}]: {p}")
